@@ -1,0 +1,194 @@
+// =========================================================================
+// GEE SCRIPT: ERA5-Land vs CMIP6 (1981-2014) Monthly Rs, RH & Wind2m Extraction
+// Study Area Asset: projects/disaster-management-474719/assets/SELECTED_ZONES_WGS1984
+// Variables: Rs (MJ/m²/day), RH (%), Wind2m (m/s at 2m height per FAO-56)
+// Uniform Spatial Resolution: 27,830 m (0.25°)
+// Output Folder: Google Drive -> Eritrea_CMIP6_ERA5_Rs_RH_Wind2m
+// =========================================================================
+
+// 1. Load AEZ Polygons & Configuration Parameters
+var aez = ee.FeatureCollection("projects/disaster-management-474719/assets/SELECTED_ZONES_WGS1984");
+var startYear = 1981;
+var endYear = 2014;
+var spatialScale = 27830; // Uniform 0.25° grid size matching your baseline script
+var driveFolder = 'Eritrea_CMIP6_ERA5_Rs_RH_Wind2m'; // Target Google Drive folder
+
+var years = ee.List.sequence(startYear, endYear);
+var months = ee.List.sequence(1, 12);
+
+// Center Map view on study area
+Map.centerObject(aez, 7);
+Map.addLayer(aez, {color: 'red'}, 'AEZ Boundaries');
+
+// =========================================================================
+// 2. PROCESS ERA5-LAND REANALYSIS (1981 - 2014)
+// =========================================================================
+var era5Raw = ee.ImageCollection("ECMWF/ERA5_LAND/MONTHLY_BY_HOUR")
+  .filterDate(startYear + '-01-01', (endYear + 1) + '-01-01')
+  .filterBounds(aez);
+
+// 2A. Instantaneous variables across all 24 diurnal hours: RH (%) & Wind2m (m/s)
+var era5HourlyInst = era5Raw.map(function(img) {
+  var tC  = img.select('temperature_2m').subtract(273.15);
+  var tdC = img.select('dewpoint_temperature_2m').subtract(273.15);
+
+  var ea = tdC.multiply(17.27).divide(tdC.add(237.3)).exp().multiply(0.6108);
+  var es = tC.multiply(17.27).divide(tC.add(237.3)).exp().multiply(0.6108);
+  var rh = ea.divide(es).multiply(100).clamp(0, 100).rename('RH');
+
+  var u10 = img.select('u_component_of_wind_10m');
+  var v10 = img.select('v_component_of_wind_10m');
+  var wind2m = u10.pow(2).add(v10.pow(2)).sqrt().multiply(0.748).rename('Wind2m');
+
+  return rh.addBands(wind2m)
+           .copyProperties(img, ['system:time_start', 'year', 'month']);
+});
+
+// 2B. Accumulated solar radiation at hour == 0 (full 24h daily total: J/m²/day -> MJ/m²/day)
+var era5SolarHour0 = era5Raw
+  .filter(ee.Filter.eq('hour', 0))
+  .map(function(img) {
+    var rs = img.select('surface_solar_radiation_downwards')
+                .divide(1e6) // J/m²/day to MJ/m²/day
+                .rename('Rs');
+    return rs.copyProperties(img, ['system:time_start', 'year', 'month']);
+  });
+
+// 2C. Combine into Monthly Images (1981 - 2014)
+var era5LandMonthly = ee.ImageCollection.fromImages(
+  years.map(function(y) {
+    return months.map(function(m) {
+      var instMean = era5HourlyInst
+        .filter(ee.Filter.eq('year', y))
+        .filter(ee.Filter.eq('month', m))
+        .mean();
+
+      var rsMean = era5SolarHour0
+        .filter(ee.Filter.eq('year', y))
+        .filter(ee.Filter.eq('month', m))
+        .mean();
+
+      var dateString = ee.Date.fromYMD(y, m, 1).format('YYYY-MM');
+      return rsMean.addBands(instMean)
+        .select(['Rs', 'RH', 'Wind2m'])
+        .set({
+          'date': dateString,
+          'dataset': 'ERA5_LAND',
+          'model': 'ERA5_Land_Reanalysis'
+        });
+    });
+  }).flatten()
+);
+
+// Extract Spatial Zonal Statistics for ERA5-Land
+var era5LandZonal = era5LandMonthly.map(function(img) {
+  return img.reduceRegions({
+    collection: aez,
+    reducer: ee.Reducer.mean(),
+    scale: spatialScale,
+    crs: 'EPSG:4326'
+  }).map(function(feat) {
+    return feat.set({
+      'date': img.get('date'),
+      'dataset': img.get('dataset'),
+      'model': img.get('model')
+    });
+  });
+}).flatten();
+
+var era5LandExportTable = era5LandZonal.map(function(f) {
+  return f.setGeometry(null);
+});
+
+Export.table.toDrive({
+  collection: era5LandExportTable,
+  description: 'ERA5_Land_Rs_RH_Wind2m_Monthly_1981_2014',
+  folder: driveFolder,
+  fileFormat: 'CSV',
+  selectors: ['AGRO_ZONE', 'date', 'dataset', 'model', 'Rs', 'RH', 'Wind2m']
+});
+
+// =========================================================================
+// 3. PROCESS 36 NEX-GDDP-CMIP6 MODELS (HISTORICAL 1981 - 2014)
+// =========================================================================
+var models = [
+  'ACCESS-CM2', 'ACCESS-ESM1-5', 'BCC-CSM2-MR', 'CanESM5', 'CESM2', 
+  'CESM2-WACCM', 'CMCC-CM2-SR5', 'CMCC-ESM2', 'CNRM-CM6-1', 'CNRM-ESM2-1', 
+  'E3SM-1-0', 'EC-Earth3', 'EC-Earth3-Veg', 'EC-Earth3-Veg-LR', 'FGOALS-g3', 
+  'GFDL-CM4', 'GFDL-ESM4', 'GISS-E2-1-G', 'HadGEM3-GC31-LL', 'HadGEM3-GC31-MM', 
+  'IITM-ESM', 'INM-CM4-8', 'INM-CM5-0', 'IPSL-CM6A-LR', 'KACE-1-0-G', 
+  'KIOST-ESM', 'MIROC-ES2L', 'MIROC6', 'MPI-ESM1-2-HR', 'MPI-ESM1-2-LR', 
+  'MRI-ESM2-0', 'NESM3', 'NorESM2-LM', 'NorESM2-MM', 'TaiESM1', 'UKESM1-0-LL'
+];
+
+models.forEach(function(modelName) {
+  var cmip6Daily = ee.ImageCollection("NASA/GDDP-CMIP6")
+    .filter(ee.Filter.eq('model', modelName))
+    .filter(ee.Filter.eq('scenario', 'historical'))
+    .filterDate(startYear + '-01-01', (endYear + 1) + '-01-01')
+    .filterBounds(aez);
+
+  // Verify model has all 3 required bands ('rsds', 'hurs', 'sfcWind')
+  var firstBands = ee.Image(cmip6Daily.first()).bandNames();
+  var hasAllBands = firstBands.containsAll(['rsds', 'hurs', 'sfcWind']);
+
+  hasAllBands.evaluate(function(isValid) {
+    if (!isValid) {
+      print('Skipping model (missing rsds, hurs, or sfcWind): ' + modelName);
+      return;
+    }
+
+    var cmip6Monthly = ee.ImageCollection.fromImages(
+      years.map(function(y) {
+        return months.map(function(m) {
+          var filtered = cmip6Daily
+            .filter(ee.Filter.calendarRange(y, y, 'year'))
+            .filter(ee.Filter.calendarRange(m, m, 'month'));
+
+          var monthlyMeans = filtered.select(['rsds', 'hurs', 'sfcWind']).mean();
+
+          // Convert rsds from W/m² to MJ/m²/day (* 0.0864)
+          var rs = monthlyMeans.select('rsds').multiply(0.0864).rename('Rs');
+          // Relative humidity (%)
+          var rh = monthlyMeans.select('hurs').clamp(0, 100).rename('RH');
+          // 10m wind speed (m/s) scaled to 2m (* 0.748)
+          var wind2m = monthlyMeans.select('sfcWind').multiply(0.748).rename('Wind2m');
+
+          var dateString = ee.Date.fromYMD(y, m, 1).format('YYYY-MM');
+          return rs.addBands([rh, wind2m]).set({
+            'date': dateString,
+            'dataset': 'NEX-GDDP-CMIP6',
+            'model': modelName
+          });
+        });
+      }).flatten()
+    );
+
+    var cmip6Zonal = cmip6Monthly.map(function(img) {
+      return img.reduceRegions({
+        collection: aez,
+        reducer: ee.Reducer.mean(),
+        scale: spatialScale,
+        crs: 'EPSG:4326'
+      }).map(function(feat) {
+        return feat.set({
+          'date': img.get('date'),
+          'dataset': img.get('dataset'),
+          'model': img.get('model')
+        });
+      });
+    }).flatten();
+
+    var cmip6ExportTable = cmip6Zonal.map(function(f) {
+      return f.setGeometry(null);
+    });
+
+    Export.table.toDrive({
+      collection: cmip6ExportTable,
+      description: 'CMIP6_' + modelName.replace(/-/g, '_') + '_Rs_RH_Wind2m_Monthly_1981_2014',
+      folder: driveFolder,
+      fileFormat: 'CSV',
+      selectors: ['AGRO_ZONE', 'date', 'dataset', 'model', 'Rs', 'RH', 'Wind2m']
+    });
+  });
+});
