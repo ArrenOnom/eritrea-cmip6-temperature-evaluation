@@ -1,0 +1,85 @@
+// 1. Define the 4 locations with metadata
+var locations = [
+  {name: 'Kirmud',   lat: 15.6979, lon: 36.9804, zone: 'Arid Lowland'},
+  {name: 'Asmara',   lat: 15.2900, lon: 38.9000, zone: 'Moist Highland'},
+  {name: 'Halhale',  lat: 15.0600, lon: 38.5000, zone: 'Moist Highland'},
+  {name: 'Shambuko', lat: 14.9185, lon: 37.8356, zone: 'Moist Lowland'}
+];
+
+// 2. Define the time period (1992 to 2024 inclusive)
+var startYear = 1992;
+var endYear = 2024;
+
+// Load CHIRPS v2.0 Daily collection (standard 0.05 deg / ~5566m resolution)
+// Note: You can swap to 'UCSB-CHC/CHIRPS/V3/DAILY_RNL' if you prefer CHIRPS v3
+var chirps = ee.ImageCollection('UCSB-CHG/CHIRPS/DAILY')
+  .select('precipitation');
+
+// Generate lists of years and months
+var years = ee.List.sequence(startYear, endYear);
+var months = ee.List.sequence(1, 12);
+
+// 3. Create a monthly summed ImageCollection (1992-01 to 2024-12)
+var monthlyImages = ee.ImageCollection.fromImages(
+  years.map(function(y) {
+    return months.map(function(m) {
+      var start = ee.Date.fromYMD(y, m, 1);
+      var end = start.advance(1, 'month');
+      
+      // Sum daily rainfall (mm) for the month
+      var monthlySum = chirps.filterDate(start, end).sum();
+      
+      return monthlySum
+        .set('year', y)
+        .set('month', m)
+        .set('year_month', start.format('YYYY-MM'))
+        .set('system:time_start', start.millis());
+    });
+  }).flatten()
+);
+
+// 4. Loop through each location, extract monthly values, and create an Export task
+locations.forEach(function(loc) {
+  // Note: ee.Geometry.Point takes [longitude, latitude]
+  var point = ee.Geometry.Point([loc.lon, loc.lat]);
+  
+  // Add points to the map for visual verification
+  Map.addLayer(point, {color: 'red'}, loc.name);
+  
+  // Extract precipitation value at the point for each month
+  var timeSeries = monthlyImages.map(function(img) {
+    var stats = img.reduceRegion({
+      reducer: ee.Reducer.first(),
+      geometry: point,
+      scale: 5566 // Native resolution of CHIRPS (~0.05 degrees)
+    });
+    
+    return ee.Feature(null, {
+      'Location': loc.name,
+      'Zone': loc.zone,
+      'Latitude': loc.lat,
+      'Longitude': loc.lon,
+      'Year': img.get('year'),
+      'Month': img.get('month'),
+      'Year_Month': img.get('year_month'),
+      'Precipitation_mm': stats.get('precipitation')
+    });
+  });
+  
+  // Queue CSV export to Google Drive
+  Export.table.toDrive({
+    collection: timeSeries,
+    description: 'CHIRPS_Monthly_' + loc.name + '_1992_2024',
+    folder: 'GEE_CHIRPS_Eritrea', // Folder created automatically in your Google Drive
+    fileNamePrefix: 'CHIRPS_Monthly_' + loc.name + '_1992_2024',
+    fileFormat: 'CSV',
+    selectors: [
+      'Location', 'Zone', 'Latitude', 'Longitude', 
+      'Year', 'Month', 'Year_Month', 'Precipitation_mm'
+    ]
+  });
+});
+
+// Center map over Eritrea
+Map.setCenter(38.1, 15.2, 8);
+print('Setup complete. Open the "Tasks" tab on the right and click RUN for all 4 exports.');
