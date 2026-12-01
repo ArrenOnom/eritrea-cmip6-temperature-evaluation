@@ -1,0 +1,198 @@
+/**
+ * CMIP6 Top-10 & ERA5-Land Near-Future (2015-01 to 2026-09) Monthly Rs, RH & Wind2m Extractor
+ * ZERO-NESTED-LOOPS PIPELINE (With Empty-Slice Guard for Missing Model-Scenario Runs)
+ * Uniform Spatial Resolution: 27,830 m (0.25°)
+ */
+
+// ==============================================================================
+// 1. BOUNDARIES & CONFIGURATION
+// ==============================================================================
+var aez_shapes = ee.FeatureCollection("projects/disaster-management-474719/assets/SELECTED_ZONES_WGS1984");
+
+// Create Overall Study Boundary (Union of all zones)
+var overall_shape = ee.Feature(aez_shapes.geometry(), {AGRO_ZONE: 'OVERALL'});
+var all_regions = aez_shapes.merge(ee.FeatureCollection([overall_shape]));
+
+var startDate = '2015-01-01';
+var endDate   = '2026-10-01'; // Exclusive end date -> stops cleanly at September 2026 (2026-09)
+var spatialScale = 27830;     // Uniform 0.25° (~27.83 km) resolution for both ERA5-Land and CMIP6
+
+// Union of Top-10 Models across Rs, RH, and Wind2m (from Table 3.2A, 3.2B, 3.2C)
+var top10Models = [
+  'ACCESS-CM2', 'ACCESS-ESM1-5', 'CMCC-ESM2', 'CNRM-ESM2-1', 'CanESM5',
+  'GFDL-CM4', 'GFDL-ESM4', 'GISS-E2-1-G', 'HadGEM3-GC31-LL', 'HadGEM3-GC31-MM',
+  'INM-CM4-8', 'IPSL-CM6A-LR', 'KACE-1-0-G', 'KIOST-ESM', 'MIROC-ES2L',
+  'MPI-ESM1-2-LR', 'NorESM2-MM', 'TaiESM1', 'UKESM1-0-LL'
+];
+
+var scenarios = ['ssp245', 'ssp585'];
+
+var getZoneName = function(feature) {
+  var zone = feature.get('AGRO_ZONE');
+  return ee.Algorithms.If(zone, zone, 'ZONE');
+};
+
+// ==============================================================================
+// 2. ERA5-LAND MONTHLY EXTRACTION (2015-01 to 2026-09)
+// ==============================================================================
+var era5Land = ee.ImageCollection("ECMWF/ERA5_LAND/MONTHLY_AGGR")
+  .filterDate(startDate, endDate)
+  .map(function(img) {
+    var dateStr = img.date().format('YYYY-MM');
+
+    // Solar Radiation: J/m²/day -> MJ/m²/day
+    var rs = img.select('surface_solar_radiation_downwards_sum')
+      .divide(1e6)
+      .rename('Rs');
+
+    // Relative Humidity (%) via FAO-56 saturation & actual vapor pressure
+    var tC  = img.select('temperature_2m').subtract(273.15);
+    var tdC = img.select('dewpoint_temperature_2m').subtract(273.15);
+    var ea  = tdC.multiply(17.27).divide(tdC.add(237.3)).exp().multiply(0.6108);
+    var es  = tC.multiply(17.27).divide(tC.add(237.3)).exp().multiply(0.6108);
+    var rh  = ea.divide(es).multiply(100).clamp(0, 100).rename('RH');
+
+    // 2-m Wind Speed (m/s): 10m resultant wind scaled to 2m height (* 0.748)
+    var u10 = img.select('u_component_of_wind_10m');
+    var v10 = img.select('v_component_of_wind_10m');
+    var wind2m = u10.pow(2).add(v10.pow(2)).sqrt().multiply(0.748).rename('Wind2m');
+
+    return rs.addBands([rh, wind2m]).set('Date', dateStr);
+  });
+
+var era5Results = era5Land.map(function(img) {
+  return all_regions.map(function(feature) {
+    var meanVal = img.reduceRegion({
+      reducer: ee.Reducer.mean(),
+      geometry: feature.geometry(),
+      scale: spatialScale,
+      crs: 'EPSG:4326',
+      maxPixels: 1e9
+    });
+
+    return ee.Feature(null, {
+      'Date': img.get('Date'),
+      'Source': 'ERA5_LAND',
+      'Model': 'ERA5_LAND',
+      'Scenario': 'OBSERVED',
+      'AGRO_ZONE': getZoneName(feature),
+      'Rs': meanVal.get('Rs'),
+      'RH': meanVal.get('RH'),
+      'Wind2m': meanVal.get('Wind2m')
+    });
+  });
+}).flatten();
+
+// ==============================================================================
+// 3. CMIP6 MONTHLY AGGREGATION (2015-01 to 2026-09)
+// ==============================================================================
+var cmip6Raw = ee.ImageCollection("NASA/GDDP-CMIP6")
+  .filterDate(startDate, endDate)
+  .filter(ee.Filter.inList('model', top10Models))
+  .filter(ee.Filter.inList('scenario', scenarios));
+
+// Build explicit list of 141 valid Year/Month combinations (2015-01 through 2026-09)
+var totalMonths = ee.Date(endDate).difference(ee.Date(startDate), 'month').round();
+
+var yearMonthList = ee.List.sequence(0, totalMonths.subtract(1)).map(function(offset) {
+  var d = ee.Date(startDate).advance(offset, 'month');
+  return ee.Dictionary({
+    'year': d.get('year'),
+    'month': d.get('month')
+  });
+});
+
+var comboList = ee.List(top10Models).map(function(m) {
+  return ee.List(scenarios).map(function(s) {
+    return yearMonthList.map(function(ym) {
+      var d = ee.Dictionary(ym);
+      return ee.Dictionary({
+        'model': m,
+        'scenario': s,
+        'year': d.get('year'),
+        'month': d.get('month')
+      });
+    });
+  });
+}).flatten();
+
+// Map directly over the flat list with an empty-collection guard
+var monthlyCMIP6Images = ee.ImageCollection(comboList.map(function(dict) {
+  var d = ee.Dictionary(dict);
+  var m = d.get('model');
+  var s = d.get('scenario');
+  var y = d.get('year');
+  var mo = d.get('month');
+
+  var filtered = cmip6Raw
+    .filter(ee.Filter.eq('model', m))
+    .filter(ee.Filter.eq('scenario', s))
+    .filter(ee.Filter.eq('year', y))
+    .filter(ee.Filter.eq('month', mo));
+
+  var count = filtered.size();
+
+  var moStr = ee.String(ee.Algorithms.If(ee.Number(mo).lt(10), ee.String('0').cat(ee.Number(mo).format('%d')), ee.Number(mo).format('%d')));
+  var dateStr = ee.String(ee.Number(y).format('%d')).cat('-').cat(moStr);
+
+  // Only compute band math when count > 0; otherwise return a tagged dummy image to filter out
+  var outImg = ee.Algorithms.If(
+    count.gt(0),
+    (function() {
+      var rs     = filtered.select('rsds').mean().multiply(0.0864).rename('Rs');
+      var rh     = filtered.select('hurs').mean().clamp(0, 100).rename('RH');
+      var wind2m = filtered.select('sfcWind').mean().multiply(0.748).rename('Wind2m');
+      return rs.addBands([rh, wind2m]);
+    })(),
+    ee.Image.constant([0, 0, 0]).rename(['Rs', 'RH', 'Wind2m'])
+  );
+
+  return ee.Image(outImg)
+    .set('Model', m)
+    .set('Scenario', ee.String(s).toUpperCase())
+    .set('Date', dateStr)
+    .set('nImages', count);
+})).filter(ee.Filter.gt('nImages', 0));
+
+// Reduce regions natively
+var cmip6Results = monthlyCMIP6Images.map(function(img) {
+  return all_regions.map(function(feature) {
+    var meanVals = img.reduceRegion({
+      reducer: ee.Reducer.mean(),
+      geometry: feature.geometry(),
+      scale: spatialScale,
+      crs: 'EPSG:4326',
+      maxPixels: 1e9
+    });
+
+    return ee.Feature(null, {
+      'Date': img.get('Date'),
+      'Source': 'CMIP6',
+      'Model': img.get('Model'),
+      'Scenario': img.get('Scenario'),
+      'AGRO_ZONE': getZoneName(feature),
+      'Rs': meanVals.get('Rs'),
+      'RH': meanVals.get('RH'),
+      'Wind2m': meanVals.get('Wind2m')
+    });
+  });
+}).flatten();
+
+// ==============================================================================
+// 4. EXPORT
+// ==============================================================================
+Export.table.toDrive({
+  collection: era5Results,
+  description: 'ERA5_Land_NearFuture_2015_2026_09_Monthly_Rs_RH_Wind2m',
+  fileFormat: 'CSV',
+  selectors: ['Date', 'Source', 'Model', 'Scenario', 'AGRO_ZONE', 'Rs', 'RH', 'Wind2m']
+});
+
+Export.table.toDrive({
+  collection: cmip6Results,
+  description: 'CMIP6_Top10_NearFuture_2015_2026_09_Monthly_Rs_RH_Wind2m',
+  fileFormat: 'CSV',
+  selectors: ['Date', 'Source', 'Model', 'Scenario', 'AGRO_ZONE', 'Rs', 'RH', 'Wind2m']
+});
+
+print("✔ Full fixed 2015-01 to 2026-09 Rs, RH & Wind2m pipeline ready! Click Run in Tasks.");
